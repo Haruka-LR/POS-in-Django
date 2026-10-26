@@ -31,6 +31,7 @@ SHARED_APPS = (
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'clientes',
+    'rest_framework',
 )
 TENANT_MODEL = "clientes.Cliente" 
 TENANT_DOMAIN_MODEL = "clientes.Dominio"
