@@ -23,7 +23,6 @@ ALLOWED_HOSTS = []
 # Application definition
 
 INSTALLED_APPS = (
-    'django_tenants',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -76,7 +75,6 @@ DATABASES = {
         'PORT': os.getenv('DB_PORT'),
     }
 }
-DATABASE_ROUTERS = ('django_tenants.routers.TenantSyncRouter',)
 
 
 
