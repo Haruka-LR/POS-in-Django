@@ -22,7 +22,7 @@ ALLOWED_HOSTS = []
 
 # Application definition
 
-SHARED_APPS = (
+INSTALLED_APPS = (
     'django_tenants',
     'django.contrib.admin',
     'django.contrib.auth',
@@ -32,18 +32,8 @@ SHARED_APPS = (
     'django.contrib.staticfiles',
     'clientes',
     'rest_framework',
-)
-TENANT_MODEL = "clientes.Cliente" 
-TENANT_DOMAIN_MODEL = "clientes.Dominio"
-TENANT_APPS=(
-    'django_tenants',
-    'clientes',
-    'django.contrib.admin',
-)
-INSTALLED_APPS = list(SHARED_APPS) + [app for app in TENANT_APPS if app not in SHARED_APPS]
-
+)   
 MIDDLEWARE = [
-    'django_tenants.middleware.main.TenantMainMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -78,7 +68,7 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 DATABASES = {
     'default': {
-        'ENGINE': 'django_tenants.postgresql_backend',
+        'ENGINE': 'django.db.backends.postgresql',
         'NAME': os.getenv('DB_NAME'),
         'USER': os.getenv('DB_USER'),
         'PASSWORD': os.getenv('DB_PASSWORD'),

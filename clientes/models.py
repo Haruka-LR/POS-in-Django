@@ -1,9 +1,8 @@
 from django.db import models
-from django_tenants.models import TenantMixin, DomainMixin
-class Cliente(TenantMixin):
-    nombre = models.CharField(max_length=100)
-    creado_en = models.DateField(auto_now_add=True)
-
-    auto_create_schema = True
-class Dominio(DomainMixin):
-    tenant = models.ForeignKey(Cliente, on_delete=models.CASCADE, related_name='dominios')
+class Cliente(models.Model):
+    nombre=models.CharField(max_length=50)
+    registro=models.DateField(auto_now_add=True)
+    email=models.EmailField(max_length=50)
+    numero=models.CharField(max_length=10)
+    def __str__(self):
+        return self.nombre
