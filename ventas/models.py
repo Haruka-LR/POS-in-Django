@@ -180,3 +180,100 @@ class PagoVenta(models.Model):
 
     def __str__(self) -> str:
         return f'{self.venta.folio} - {self.metodo}: ${self.monto}'
+
+
+class Devolucion(SucursalModel):
+    """
+    Devolución parcial o total de una venta completada.
+    Siempre exige autorización de un supervisor y genera folio consecutivo (DEV-000001).
+    """
+
+    class Resolucion(models.TextChoices):
+        REEMBOLSO_EFECTIVO = 'reembolso_efectivo', 'Reembolso en Efectivo'
+        NOTA_CREDITO = 'nota_credito', 'Nota de Crédito (Saldo a Favor)'
+        AJUSTE_CREDITO = 'ajuste_credito', 'Ajuste a Cuenta por Cobrar (Fiado)'
+
+    client_uuid = models.UUIDField(default=uuid.uuid4, unique=True, db_index=True)
+    folio = models.CharField(max_length=30, db_index=True)
+    venta = models.ForeignKey(
+        Venta,
+        on_delete=models.PROTECT,
+        related_name='devoluciones',
+    )
+    turno = models.ForeignKey(
+        'caja.TurnoCaja',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='devoluciones',
+    )
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='devoluciones_registradas',
+    )
+    autorizado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='devoluciones_autorizadas',
+    )
+    motivo = models.TextField()
+    resolucion = models.CharField(
+        max_length=25,
+        choices=Resolucion.choices,
+        default=Resolucion.REEMBOLSO_EFECTIVO,
+    )
+    total_devuelto = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    notas = models.TextField(blank=True, default='')
+
+    class Meta:
+        verbose_name = 'Devolución'
+        verbose_name_plural = 'Devoluciones'
+        ordering = ['-creado_en', '-id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['sucursal', 'folio'],
+                name='uq_devolucion_sucursal_folio',
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f'{self.folio} ({self.venta.folio}) - ${self.total_devuelto}'
+
+
+class DetalleDevolucion(models.Model):
+    class EstadoProducto(models.TextChoices):
+        BUEN_ESTADO = 'buen_estado', 'Buen Estado (Reingresa a Inventario)'
+        DANADO = 'danado', 'Dañado / Merma (No reingresa)'
+
+    devolucion = models.ForeignKey(
+        Devolucion,
+        on_delete=models.CASCADE,
+        related_name='detalles',
+    )
+    detalle_venta = models.ForeignKey(
+        DetalleVenta,
+        on_delete=models.PROTECT,
+        related_name='devoluciones',
+    )
+    variante = models.ForeignKey(
+        'catalogo.VarianteProducto',
+        on_delete=models.PROTECT,
+        related_name='detalles_devolucion',
+    )
+    cantidad = models.DecimalField(max_digits=12, decimal_places=3)
+    monto_linea = models.DecimalField(max_digits=12, decimal_places=2)
+    estado_producto = models.CharField(
+        max_length=20,
+        choices=EstadoProducto.choices,
+        default=EstadoProducto.BUEN_ESTADO,
+    )
+
+    class Meta:
+        verbose_name = 'Detalle de Devolución'
+        verbose_name_plural = 'Detalles de Devoluciones'
+        ordering = ['id']
+
+    def __str__(self) -> str:
+        return f'{self.devolucion.folio}: {self.variante.sku} x {self.cantidad} ({self.estado_producto})'
+

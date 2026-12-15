@@ -270,3 +270,147 @@ class Fase3CajaYVentasTests(TestCase):
             MovimientoKardex.objects.filter(variante=self.variante, tipo=MovimientoKardex.Tipo.DEVOLUCION).count(),
             1,
         )
+
+    def test_abono_cliente_efectivo_cuadra_en_corte_y_muestra_historial(self):
+        client_cajero = self._client(self.cajero)
+        client_sup = self._client(self.encargado)
+
+        r_open = client_cajero.post('/api/caja/turnos/abrir/', {'fondo_inicial': '500.00'}, format='json')
+        turno_id = r_open.data['id']
+
+        # Venta a crédito de $116 (2 cuadernos)
+        client_cajero.post(
+            '/api/ventas/',
+            {
+                'cliente': self.cliente.id,
+                'detalles': [{'variante': self.variante.id, 'cantidad': '2.000'}],
+                'pagos': [{'metodo': 'credito', 'monto': '116.00'}],
+            },
+            format='json',
+        )
+
+        # Cliente abona $66 en efectivo -> saldo baja a $50 y debe reflejarse en caja
+        r_abono = client_cajero.post(
+            '/api/clientes/abonos/',
+            {
+                'cliente': self.cliente.id,
+                'metodo': 'efectivo',
+                'monto': '66.00',
+                'notas': 'Abono parcial',
+            },
+            format='json',
+        )
+        self.assertEqual(r_abono.status_code, 201, r_abono.data)
+        self.assertEqual(r_abono.data['folio'], 'ABO-000001')
+        self.assertEqual(Decimal(r_abono.data['saldo_anterior']), Decimal('116.00'))
+        self.assertEqual(Decimal(r_abono.data['saldo_nuevo']), Decimal('50.00'))
+
+        # Historial consolidado del cliente
+        r_hist = client_cajero.get(f'/api/clientes/{self.cliente.id}/historial/')
+        self.assertEqual(r_hist.status_code, 200)
+        self.assertEqual(len(r_hist.data['ventas']), 1)
+        self.assertEqual(len(r_hist.data['abonos']), 1)
+
+        # Cerrar turno: fondo $500 + entrada abono $66 = $566 esperado
+        client_cajero.post(
+            f'/api/caja/turnos/{turno_id}/cerrar/',
+            {'efectivo_contado': '566.00'},
+            format='json',
+        )
+        r_arqueo = client_sup.get(f'/api/caja/turnos/{turno_id}/')
+        self.assertEqual(Decimal(r_arqueo.data['efectivo_esperado']), Decimal('566.00'))
+        self.assertEqual(Decimal(r_arqueo.data['diferencia_efectivo']), Decimal('0.00'))
+
+    def test_devolucion_parcial_con_pin_reingreso_vs_danado_y_nota_credito(self):
+        # Damos permiso ventas.devolver al cajero, pero SIN ventas.autorizar_supervisor
+        PermisoUsuarioOverride.objects.create(
+            usuario=self.cajero,
+            permiso=Permiso.objects.get(codigo='ventas.devolver'),
+            tipo=PermisoUsuarioOverride.Tipo.PERMITIR,
+        )
+        client_cajero = self._client(self.cajero)
+        client_cajero.post('/api/caja/turnos/abrir/', {'fondo_inicial': '500.00'}, format='json')
+
+        # Venta de 4 cuadernos ($232.00) pagados en efectivo -> stock 20 -> 16
+        r_venta = client_cajero.post(
+            '/api/ventas/',
+            {
+                'cliente': self.cliente.id,
+                'detalles': [{'variante': self.variante.id, 'cantidad': '4.000'}],
+                'pagos': [{'metodo': 'efectivo', 'monto': '232.00'}],
+            },
+            format='json',
+        )
+        venta_id = r_venta.data['id']
+        det_id = r_venta.data['detalles'][0]['id']
+
+        # Intento de devolución sin PIN de supervisor -> debe fallar (400)
+        r_fail = client_cajero.post(
+            '/api/ventas/devoluciones/',
+            {
+                'venta': venta_id,
+                'motivo': 'Cliente cambió de opinión',
+                'resolucion': 'nota_credito',
+                'detalles': [{'detalle_venta': det_id, 'cantidad': '1.000', 'estado_producto': 'buen_estado'}],
+            },
+            format='json',
+        )
+        self.assertEqual(r_fail.status_code, 400)
+
+        # Devolución parcial con PIN supervisor: 1 en buen estado (reingresa) + 1 dañado (NO reingresa)
+        # Resolución: nota_credito -> suma $116.00 a saldo_a_favor del cliente
+        r_dev = client_cajero.post(
+            '/api/ventas/devoluciones/',
+            {
+                'venta': venta_id,
+                'motivo': '1 sin abrir y 1 con pasta rota',
+                'resolucion': 'nota_credito',
+                'supervisor_username': 'supervisor1',
+                'supervisor_pin': '4321',
+                'detalles': [
+                    {'detalle_venta': det_id, 'cantidad': '1.000', 'estado_producto': 'buen_estado'},
+                    {'detalle_venta': det_id, 'cantidad': '1.000', 'estado_producto': 'danado'},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(r_dev.status_code, 201, r_dev.data)
+        self.assertEqual(r_dev.data['folio'], 'DEV-000001')
+        self.assertEqual(Decimal(r_dev.data['total_devuelto']), Decimal('116.00'))
+
+        # Stock pasó de 16 -> 17 (solo reingresó el que estaba en buen estado)
+        inv = InventarioSucursal.objects.get(sucursal=self.sucursal, variante=self.variante)
+        self.assertEqual(inv.stock_actual, Decimal('17.000'))
+
+        # Cliente tiene $116 de saldo a favor y venta quedó en devuelta_parcial
+        self.cliente.refresh_from_db()
+        self.assertEqual(self.cliente.saldo_a_favor, Decimal('116.00'))
+        venta_obj = Venta.objects.get(id=venta_id)
+        self.assertEqual(venta_obj.estado, Venta.Estado.DEVUELTA_PARCIAL)
+
+    def test_tickets_escpos_y_pdf_58mm_y_80mm(self):
+        client_cajero = self._client(self.cajero)
+        client_cajero.post('/api/caja/turnos/abrir/', {'fondo_inicial': '500.00'}, format='json')
+        r_venta = client_cajero.post(
+            '/api/ventas/',
+            {
+                'detalles': [{'variante': self.variante.id, 'cantidad': '1.000'}],
+                'pagos': [{'metodo': 'efectivo', 'monto': '58.00', 'monto_recibido': '100.00'}],
+            },
+            format='json',
+        )
+        venta_id = r_venta.data['id']
+
+        # ESC/POS 58mm (32 columnas)
+        r_58 = client_cajero.get(f'/api/ventas/{venta_id}/ticket/?ancho=58')
+        self.assertEqual(r_58.status_code, 200)
+        self.assertEqual(r_58.data['columnas'], 32)
+        self.assertIn('VTA-000001', r_58.data['texto_plano'])
+        self.assertTrue(len(r_58.data['escpos_base64']) > 20)
+
+        # PDF 80mm válido (%PDF)
+        r_pdf = client_cajero.get(f'/api/ventas/{venta_id}/ticket-pdf/?ancho=80')
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf['Content-Type'], 'application/pdf')
+        self.assertTrue(r_pdf.content.startswith(b'%PDF'))
+

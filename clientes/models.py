@@ -1,6 +1,10 @@
+import uuid
 from decimal import Decimal
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
+
+from core.models import SucursalModel
 
 
 class Cliente(models.Model):
@@ -23,6 +27,11 @@ class Cliente(models.Model):
         default=Decimal('0.00'),
     )
     saldo_pendiente = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    saldo_a_favor = models.DecimalField(
         max_digits=12,
         decimal_places=2,
         default=Decimal('0.00'),
@@ -52,3 +61,52 @@ class Cliente(models.Model):
 
     def __str__(self) -> str:
         return self.nombre
+
+
+class AbonoCliente(SucursalModel):
+    """Registro inmutable de abonos a cuentas por cobrar de clientes."""
+
+    class Metodo(models.TextChoices):
+        EFECTIVO = 'efectivo', 'Efectivo'
+        TARJETA = 'tarjeta', 'Tarjeta'
+        TRANSFERENCIA = 'transferencia', 'Transferencia'
+
+    client_uuid = models.UUIDField(default=uuid.uuid4, unique=True, db_index=True)
+    folio = models.CharField(max_length=30, db_index=True)
+    cliente = models.ForeignKey(
+        Cliente,
+        on_delete=models.PROTECT,
+        related_name='abonos',
+    )
+    turno = models.ForeignKey(
+        'caja.TurnoCaja',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='abonos_clientes',
+    )
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='abonos_registrados',
+    )
+    metodo = models.CharField(max_length=20, choices=Metodo.choices, db_index=True)
+    monto = models.DecimalField(max_digits=12, decimal_places=2)
+    saldo_anterior = models.DecimalField(max_digits=12, decimal_places=2)
+    saldo_nuevo = models.DecimalField(max_digits=12, decimal_places=2)
+    referencia = models.CharField(max_length=100, blank=True, default='')
+    notas = models.TextField(blank=True, default='')
+
+    class Meta:
+        verbose_name = 'Abono de Cliente'
+        verbose_name_plural = 'Abonos de Clientes'
+        ordering = ['-creado_en', '-id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['sucursal', 'folio'],
+                name='uq_abono_sucursal_folio',
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f'{self.folio} - {self.cliente.nombre}: ${self.monto}'

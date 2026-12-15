@@ -4,7 +4,7 @@ from rest_framework import serializers
 from catalogo.models import VarianteProducto
 from clientes.models import Cliente
 from core.utils import obtener_sucursal_request
-from .models import DetalleVenta, PagoVenta, Venta
+from .models import DetalleDevolucion, DetalleVenta, Devolucion, PagoVenta, Venta
 
 
 def _usuario_puede_ver_utilidad(request) -> bool:
@@ -186,3 +186,85 @@ class CancelarVentaSerializer(serializers.Serializer):
     supervisor_username = serializers.CharField(required=False, allow_blank=True, default='')
     supervisor_pin = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
     supervisor_password = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+
+
+class DetalleDevolucionReadSerializer(serializers.ModelSerializer):
+    sku = serializers.CharField(source='detalle_venta.sku_snapshot', read_only=True)
+    producto_nombre = serializers.CharField(
+        source='detalle_venta.nombre_producto_snapshot', read_only=True
+    )
+
+    class Meta:
+        model = DetalleDevolucion
+        fields = [
+            'id',
+            'detalle_venta',
+            'variante',
+            'sku',
+            'producto_nombre',
+            'cantidad',
+            'monto_linea',
+            'estado_producto',
+        ]
+
+
+class DevolucionReadSerializer(serializers.ModelSerializer):
+    venta_folio = serializers.CharField(source='venta.folio', read_only=True)
+    usuario_username = serializers.CharField(source='usuario.username', read_only=True)
+    autorizado_por_username = serializers.CharField(
+        source='autorizado_por.username', read_only=True
+    )
+    detalles = DetalleDevolucionReadSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Devolucion
+        fields = [
+            'id',
+            'client_uuid',
+            'folio',
+            'sucursal',
+            'venta',
+            'venta_folio',
+            'turno',
+            'usuario',
+            'usuario_username',
+            'autorizado_por',
+            'autorizado_por_username',
+            'motivo',
+            'resolucion',
+            'total_devuelto',
+            'notas',
+            'detalles',
+            'creado_en',
+        ]
+
+
+class DetalleDevolucionInputSerializer(serializers.Serializer):
+    detalle_venta = serializers.PrimaryKeyRelatedField(queryset=DetalleVenta.objects.all())
+    cantidad = serializers.DecimalField(max_digits=12, decimal_places=3)
+    estado_producto = serializers.ChoiceField(
+        choices=DetalleDevolucion.EstadoProducto.choices,
+        required=False,
+        default=DetalleDevolucion.EstadoProducto.BUEN_ESTADO,
+    )
+
+
+class DevolucionCreateInputSerializer(serializers.Serializer):
+    client_uuid = serializers.UUIDField(required=False)
+    venta = serializers.PrimaryKeyRelatedField(queryset=Venta.objects.all())
+    motivo = serializers.CharField(required=True, min_length=3)
+    resolucion = serializers.ChoiceField(
+        choices=Devolucion.Resolucion.choices,
+        default=Devolucion.Resolucion.REEMBOLSO_EFECTIVO,
+    )
+    notas = serializers.CharField(required=False, allow_blank=True, default='')
+    detalles = DetalleDevolucionInputSerializer(many=True)
+    supervisor_username = serializers.CharField(required=False, allow_blank=True, default='')
+    supervisor_pin = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+    supervisor_password = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+
+    def validate_detalles(self, value):
+        if not value:
+            raise serializers.ValidationError('Debes incluir al menos un artículo a devolver.')
+        return value
+
