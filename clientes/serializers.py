@@ -1,5 +1,7 @@
 from decimal import Decimal
 from rest_framework import serializers
+
+from core.utils import obtener_sucursal_request
 from .models import Cliente
 
 
@@ -14,6 +16,7 @@ class ClienteSerializer(serializers.ModelSerializer):
         model = Cliente
         fields = [
             'id',
+            'tenant',
             'nombre',
             'email',
             'telefono',
@@ -27,13 +30,16 @@ class ClienteSerializer(serializers.ModelSerializer):
             'activo',
             'registro',
             'actualizado_en',
+            'eliminado_en',
         ]
         read_only_fields = [
             'id',
+            'tenant',
             'saldo_pendiente',
             'credito_disponible',
             'registro',
             'actualizado_en',
+            'eliminado_en',
         ]
 
     def validate_limite_credito(self, value):
@@ -44,9 +50,10 @@ class ClienteSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if user and not user.es_supervisor:
-            if 'permite_credito' in attrs or 'limite_credito' in attrs:
+        if user and ('permite_credito' in attrs or 'limite_credito' in attrs):
+            sucursal = obtener_sucursal_request(request, requerida=False)
+            if not user.tiene_permiso('clientes.gestionar_credito', sucursal=sucursal):
                 raise serializers.ValidationError(
-                    'Solo un Encargado o Administrador puede configurar el crédito del cliente.'
+                    'No tienes el permiso clientes.gestionar_credito para configurar el crédito.'
                 )
         return attrs
