@@ -65,6 +65,10 @@ class UsuarioSerializer(serializers.ModelSerializer):
     nombre_completo = serializers.CharField(read_only=True)
     tiene_pin = serializers.SerializerMethodField()
     rol_rbac_nombre = serializers.CharField(source='rol_rbac.nombre', read_only=True, default=None)
+    tenant_nombre = serializers.CharField(source='tenant.nombre', read_only=True, default=None)
+    sucursal_predeterminada_nombre = serializers.CharField(
+        source='sucursal_predeterminada.nombre', read_only=True, default=None
+    )
     permisos = serializers.SerializerMethodField()
 
     class Meta:
@@ -77,7 +81,9 @@ class UsuarioSerializer(serializers.ModelSerializer):
             'nombre_completo',
             'email',
             'tenant',
+            'tenant_nombre',
             'sucursal_predeterminada',
+            'sucursal_predeterminada_nombre',
             'sucursales_permitidas',
             'rol',
             'rol_rbac',
