@@ -6,11 +6,15 @@ from .views import (
     CustomTokenObtainPairView,
     LogoutView,
     PerfilActualView,
+    PermisoViewSet,
+    RolViewSet,
     UsuarioViewSet,
     VerificarSupervisorView,
 )
 
 router = DefaultRouter()
+router.register(r'permisos', PermisoViewSet, basename='permiso')
+router.register(r'roles', RolViewSet, basename='rol')
 router.register(r'usuarios', UsuarioViewSet, basename='usuario')
 
 urlpatterns = [

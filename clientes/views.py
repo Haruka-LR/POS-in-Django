@@ -1,23 +1,31 @@
 from rest_framework import status, viewsets
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from usuarios.permissions import EsSupervisor
+from core.mixins import TenantQuerysetMixin
+from usuarios.permissions import PermisoPorAccion
 from .models import Cliente
 from .serializers import ClienteSerializer
 
 
-class ClienteViewSet(viewsets.ModelViewSet):
+class ClienteViewSet(TenantQuerysetMixin, viewsets.ModelViewSet):
     queryset = Cliente.objects.all()
     serializer_class = ClienteSerializer
+    permission_classes = [PermisoPorAccion]
+    permisos_por_accion = {
+        'list': 'clientes.ver',
+        'retrieve': 'clientes.ver',
+        'create': 'clientes.crear',
+        'update': 'clientes.editar',
+        'partial_update': 'clientes.editar',
+        'destroy': 'clientes.eliminar',
+    }
     filterset_fields = ['activo', 'permite_credito']
     search_fields = ['nombre', 'telefono', 'email', 'rfc']
     ordering_fields = ['nombre', 'saldo_pendiente', 'registro']
 
-    def get_permissions(self):
-        if self.action == 'destroy':
-            return [EsSupervisor()]
-        return [IsAuthenticated()]
+    def perform_create(self, serializer):
+        tenant = self.request.user.tenant
+        serializer.save(tenant=tenant)
 
     def destroy(self, request, *args, **kwargs):
         cliente = self.get_object()
@@ -30,6 +38,5 @@ class ClienteViewSet(viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        cliente.activo = False
-        cliente.save(update_fields=['activo'])
+        cliente.soft_delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

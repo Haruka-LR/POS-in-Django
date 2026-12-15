@@ -42,8 +42,11 @@ INSTALLED_APPS = [
     'rest_framework_simplejwt.token_blacklist',
     'django_filters',
     # Local apps
+    'negocios',
     'usuarios',
     'clientes',
+    'catalogo',
+    'inventario',
 ]
 
 MIDDLEWARE = [
@@ -145,6 +148,8 @@ MAILERS = {
 
 
 # CORS (Next.js frontend)
+from corsheaders.defaults import default_headers
+
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
@@ -154,6 +159,10 @@ CORS_ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    'x-sucursal-id',
+]
 
 
 # Django REST Framework

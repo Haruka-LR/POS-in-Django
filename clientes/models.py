@@ -1,8 +1,16 @@
 from decimal import Decimal
 from django.db import models
+from django.utils import timezone
 
 
 class Cliente(models.Model):
+    tenant = models.ForeignKey(
+        'negocios.Tenant',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='clientes',
+    )
     nombre = models.CharField(max_length=120, db_index=True)
     email = models.EmailField(max_length=100, blank=True, default='')
     telefono = models.CharField(max_length=20, blank=True, default='', db_index=True)
@@ -22,12 +30,18 @@ class Cliente(models.Model):
     notas = models.TextField(blank=True, default='')
     activo = models.BooleanField(default=True, db_index=True)
     registro = models.DateTimeField(auto_now_add=True)
-    actualizado_en = models.DateTimeField(auto_now=True)
+    actualizado_en = models.DateTimeField(auto_now=True, db_index=True)
+    eliminado_en = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = 'Cliente'
         verbose_name_plural = 'Clientes'
         ordering = ['nombre']
+
+    def soft_delete(self) -> None:
+        self.activo = False
+        self.eliminado_en = timezone.now()
+        self.save(update_fields=['activo', 'eliminado_en', 'actualizado_en'])
 
     @property
     def credito_disponible(self) -> Decimal:
