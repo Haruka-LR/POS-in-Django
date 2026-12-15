@@ -1,4 +1,8 @@
 venv/
+ambiente_virtual/
 .env
 db.sqlite3
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
