@@ -1,3 +1,4 @@
+from django.http import HttpResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -7,10 +8,12 @@ from core.mixins import SucursalQuerysetMixin
 from core.utils import obtener_sucursal_request
 from usuarios.permissions import PermisoPorAccion
 from usuarios.serializers import VerificarSupervisorSerializer
-from .models import Venta
+from .models import Devolucion, Venta
 from .serializers import (
     CancelarVentaSerializer,
     CobrarVentaEnEsperaSerializer,
+    DevolucionCreateInputSerializer,
+    DevolucionReadSerializer,
     VentaCreateInputSerializer,
     VentaEnEsperaUpdateInputSerializer,
     VentaReadSerializer,
@@ -21,7 +24,40 @@ from .services import (
     cobrar_venta_en_espera,
     crear_venta,
     descartar_venta_en_espera,
+    registrar_devolucion,
 )
+from .tickets import generar_escpos_ticket, generar_pdf_ticket
+
+
+def _resolver_supervisor(request, data: dict, mensaje_requerido: str):
+    sucursal = obtener_sucursal_request(request, requerida=False)
+    if data.get('supervisor_username'):
+        sup_ser = VerificarSupervisorSerializer(
+            data={
+                'username': data['supervisor_username'],
+                'pin': data.get('supervisor_pin', ''),
+                'password': data.get('supervisor_password', ''),
+            },
+            context={'request': request},
+        )
+        sup_ser.is_valid(raise_exception=True)
+        return sup_ser.validated_data['supervisor']
+    if request.user.tiene_permiso('ventas.autorizar_supervisor', sucursal=sucursal):
+        return request.user
+    raise ValidationError({'supervisor_username': mensaje_requerido})
+
+
+def _parse_ancho_ticket(request) -> int | None:
+    raw = request.query_params.get('ancho')
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        if val in (58, 80):
+            return val
+    except ValueError:
+        pass
+    raise ValidationError({'ancho': 'El ancho del ticket debe ser 58 u 80 (mm).'})
 
 
 class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
@@ -31,10 +67,11 @@ class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
     - Tickets en espera (aparcados): crear, listar, editar, cobrar o descartar.
     - Sincronización en lote Offline-First (idempotente por client_uuid).
     - Cancelación auditada con autorización de supervisor (nunca DELETE físico).
+    - Impresión de tickets térmicos (58mm / 80mm) en ESC/POS y PDF limpio.
     """
 
     queryset = (
-        Venta.objects.select_related('cajero', 'cliente', 'sucursal', 'turno')
+        Venta.objects.select_related('cajero', 'cliente', 'sucursal', 'tenant', 'turno')
         .prefetch_related('detalles', 'pagos')
         .all()
     )
@@ -43,6 +80,8 @@ class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
     permisos_por_accion = {
         'list': 'ventas.ver',
         'retrieve': 'ventas.ver',
+        'ticket': 'ventas.ver',
+        'ticket_pdf': 'ventas.ver',
         'create': 'ventas.crear',
         'partial_update': 'ventas.crear',
         'en_espera': 'ventas.ver',
@@ -124,10 +163,6 @@ class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='sync-offline')
     def sync_offline(self, request):
-        """
-        Recibe cola de ventas offline desde IndexedDB y procesa cada una de forma
-        idempotente por `client_uuid`, devolviendo resultado individual.
-        """
         ventas_payload = request.data.get('ventas')
         if not isinstance(ventas_payload, list) or not ventas_payload:
             raise ValidationError({'ventas': 'Debes enviar una lista no vacía de ventas.'})
@@ -190,29 +225,11 @@ class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        sucursal = obtener_sucursal_request(request, requerida=False)
-        if data.get('supervisor_username'):
-            sup_ser = VerificarSupervisorSerializer(
-                data={
-                    'username': data['supervisor_username'],
-                    'pin': data.get('supervisor_pin', ''),
-                    'password': data.get('supervisor_password', ''),
-                },
-                context={'request': request},
-            )
-            sup_ser.is_valid(raise_exception=True)
-            supervisor = sup_ser.validated_data['supervisor']
-        elif request.user.tiene_permiso('ventas.autorizar_supervisor', sucursal=sucursal):
-            supervisor = request.user
-        else:
-            raise ValidationError(
-                {
-                    'supervisor_username': (
-                        'Se requiere autorización de un supervisor (PIN o contraseña) '
-                        'para cancelar una venta completada.'
-                    )
-                }
-            )
+        supervisor = _resolver_supervisor(
+            request,
+            data,
+            'Se requiere autorización de un supervisor (PIN o contraseña) para cancelar una venta completada.',
+        )
 
         venta_cancelada = cancelar_venta_completada(
             venta=venta,
@@ -222,3 +239,71 @@ class VentaViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
             reingresar_inventario=data['reingresar_inventario'],
         )
         return Response(VentaReadSerializer(venta_cancelada, context={'request': request}).data)
+
+    @action(detail=True, methods=['get'], url_path='ticket')
+    def ticket(self, request, pk=None):
+        """Devuelve JSON estructurado, vista previa en texto y comandos ESC/POS en base64 (58mm/80mm)."""
+        venta = self.get_object()
+        ancho = _parse_ancho_ticket(request)
+        return Response(generar_escpos_ticket(venta, ancho_mm=ancho))
+
+    @action(detail=True, methods=['get'], url_path='ticket-pdf')
+    def ticket_pdf(self, request, pk=None):
+        """Devuelve el ticket en PDF limpio exactamente al ancho térmico (58mm u 80mm)."""
+        venta = self.get_object()
+        ancho = _parse_ancho_ticket(request)
+        pdf_bytes = generar_pdf_ticket(venta, ancho_mm=ancho)
+        response = HttpResponse(pdf_bytes, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="ticket-{venta.folio}.pdf"'
+        return response
+
+
+class DevolucionViewSet(SucursalQuerysetMixin, viewsets.ModelViewSet):
+    """Gestión auditada e inmutable de devoluciones parciales/totales con autorización de supervisor."""
+
+    queryset = (
+        Devolucion.objects.select_related('venta', 'usuario', 'autorizado_por', 'sucursal')
+        .prefetch_related('detalles__detalle_venta')
+        .all()
+    )
+    serializer_class = DevolucionReadSerializer
+    permission_classes = [PermisoPorAccion]
+    permisos_por_accion = {
+        'list': 'ventas.ver',
+        'retrieve': 'ventas.ver',
+        'create': 'ventas.devolver',
+    }
+    http_method_names = ['get', 'post', 'head', 'options']
+    filterset_fields = ['venta', 'resolucion', 'usuario', 'autorizado_por']
+    search_fields = ['folio', 'venta__folio', 'motivo']
+    ordering_fields = ['creado_en', 'total_devuelto']
+
+    def create(self, request, *args, **kwargs):
+        serializer = DevolucionCreateInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        venta = data['venta']
+        if request.user.tenant_id and venta.tenant_id != request.user.tenant_id:
+            raise ValidationError({'venta': 'La venta no pertenece a tu negocio.'})
+
+        supervisor = _resolver_supervisor(
+            request,
+            data,
+            'Se requiere autorización de un supervisor (PIN o contraseña) para procesar una devolución.',
+        )
+
+        devolucion, creada = registrar_devolucion(
+            venta=venta,
+            usuario=request.user,
+            supervisor=supervisor,
+            detalles_data=data['detalles'],
+            motivo=data['motivo'],
+            resolucion=data['resolucion'],
+            notas=data.get('notas', ''),
+            client_uuid=data.get('client_uuid'),
+        )
+        return Response(
+            DevolucionReadSerializer(devolucion, context={'request': request}).data,
+            status=status.HTTP_201_CREATED if creada else status.HTTP_200_OK,
+        )

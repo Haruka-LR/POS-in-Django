@@ -1,5 +1,6 @@
 from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -8,7 +9,7 @@ from catalogo.models import InventarioSucursal, VarianteProducto
 from clientes.models import Cliente
 from inventario.models import MovimientoKardex
 from inventario.services import registrar_movimiento_kardex
-from .models import DetalleVenta, PagoVenta, Venta
+from .models import DetalleDevolucion, DetalleVenta, Devolucion, PagoVenta, Venta
 
 
 def _q2(valor: Decimal) -> Decimal:
@@ -556,3 +557,232 @@ def cancelar_venta_completada(
         ]
     )
     return venta_locked
+
+
+def generar_folio_devolucion(sucursal) -> str:
+    ultima = (
+        Devolucion.objects.select_for_update()
+        .filter(sucursal=sucursal)
+        .order_by('-id')
+        .first()
+    )
+    siguiente = 1
+    if ultima and ultima.folio.startswith('DEV-'):
+        try:
+            siguiente = int(ultima.folio.split('-')[-1]) + 1
+        except ValueError:
+            siguiente = Devolucion.objects.filter(sucursal=sucursal).count() + 1
+    return f'DEV-{siguiente:06d}'
+
+
+@transaction.atomic
+def registrar_devolucion(
+    *,
+    venta: Venta,
+    usuario,
+    supervisor,
+    detalles_data: list[dict],
+    motivo: str,
+    resolucion: str,
+    notas: str = '',
+    client_uuid=None,
+) -> tuple[Devolucion, bool]:
+    """
+    Procesa una devolución parcial o total:
+    - Exige supervisor autorizado y motivo obligatorio.
+    - Reingresa automáticamente al inventario vía Kardex si estado_producto == 'buen_estado'.
+    - Aplica resolución financiera: reembolso_efectivo, nota_credito (saldo_a_favor) o ajuste_credito.
+    - Actualiza el estado de la venta a devuelta_parcial o devuelta.
+    """
+    if client_uuid is not None:
+        existente = (
+            Devolucion.objects.select_related('venta', 'usuario', 'autorizado_por')
+            .prefetch_related('detalles')
+            .filter(client_uuid=client_uuid)
+            .first()
+        )
+        if existente:
+            return existente, False
+
+    if not (motivo or '').strip():
+        raise ValidationError({'motivo': 'El motivo de la devolución es obligatorio.'})
+
+    if not detalles_data:
+        raise ValidationError({'detalles': 'Debes indicar al menos un producto a devolver.'})
+
+    venta_locked = (
+        Venta.objects.select_for_update()
+        .select_related('sucursal', 'cliente', 'turno')
+        .prefetch_related('detalles__variante__producto')
+        .get(pk=venta.pk)
+    )
+    if venta_locked.estado not in (Venta.Estado.COMPLETADA, Venta.Estado.DEVUELTA_PARCIAL):
+        raise ValidationError(
+            {'venta': f'No se pueden devolver artículos de una venta en estado "{venta_locked.estado}".'}
+        )
+
+    detalles_venta_map = {d.id: d for d in venta_locked.detalles.all()}
+    devueltas_previas = {
+        row['detalle_venta_id']: row['total'] or Decimal('0.000')
+        for row in DetalleDevolucion.objects.filter(detalle_venta__venta=venta_locked)
+        .values('detalle_venta_id')
+        .annotate(total=Sum('cantidad'))
+    }
+
+    total_devuelto = Decimal('0.00')
+    lineas_nuevas = []
+    acumulado_en_esta_peticion: dict[int, Decimal] = {}
+
+    for item in detalles_data:
+        det_venta: DetalleVenta = item['detalle_venta']
+        if det_venta.id not in detalles_venta_map:
+            raise ValidationError(
+                {'detalles': f'El detalle de venta #{det_venta.id} no pertenece a la venta {venta_locked.folio}.'}
+            )
+        det_real = detalles_venta_map[det_venta.id]
+        cantidad = item['cantidad']
+        if cantidad <= Decimal('0'):
+            raise ValidationError({'detalles': 'La cantidad a devolver debe ser mayor a cero.'})
+
+        ya_devuelta = devueltas_previas.get(det_real.id, Decimal('0.000')) + acumulado_en_esta_peticion.get(
+            det_real.id, Decimal('0.000')
+        )
+        disponible = det_real.cantidad - ya_devuelta
+        if cantidad > disponible:
+            raise ValidationError(
+                {
+                    'detalles': (
+                        f'Cantidad a devolver ({cantidad}) excede lo disponible ({disponible}) '
+                        f'para {det_real.nombre_producto_snapshot}.'
+                    )
+                }
+            )
+        acumulado_en_esta_peticion[det_real.id] = (
+            acumulado_en_esta_peticion.get(det_real.id, Decimal('0.000')) + cantidad
+        )
+
+        # Monto proporcional al total_linea congelado (respetando descuentos e impuestos de la venta)
+        monto_linea = _q2((det_real.total_linea / det_real.cantidad) * cantidad)
+        total_devuelto += monto_linea
+
+        lineas_nuevas.append(
+            {
+                'detalle_venta': det_real,
+                'variante': det_real.variante,
+                'cantidad': cantidad,
+                'monto_linea': monto_linea,
+                'estado_producto': item.get(
+                    'estado_producto', DetalleDevolucion.EstadoProducto.BUEN_ESTADO
+                ),
+            }
+        )
+
+    # Validar resolución financiera antes de crear registros
+    turno_activo = TurnoCaja.objects.filter(
+        sucursal=venta_locked.sucursal,
+        usuario=usuario,
+        estado=TurnoCaja.Estado.ABIERTO,
+    ).first()
+
+    if resolucion == Devolucion.Resolucion.NOTA_CREDITO:
+        if not venta_locked.cliente_id:
+            raise ValidationError(
+                {'resolucion': 'Para generar una nota de crédito la venta debe estar vinculada a un cliente.'}
+            )
+    elif resolucion == Devolucion.Resolucion.AJUSTE_CREDITO:
+        if not venta_locked.cliente_id:
+            raise ValidationError(
+                {'resolucion': 'Para ajustar crédito la venta debe estar vinculada a un cliente.'}
+            )
+        cliente_check = Cliente.objects.select_for_update().get(pk=venta_locked.cliente_id)
+        if cliente_check.saldo_pendiente < total_devuelto:
+            raise ValidationError(
+                {
+                    'resolucion': (
+                        f'El saldo pendiente del cliente (${cliente_check.saldo_pendiente}) es menor '
+                        f'al total devuelto (${total_devuelto}). Usa nota_credito o reembolso_efectivo.'
+                    )
+                }
+            )
+
+    folio = generar_folio_devolucion(venta_locked.sucursal)
+    kwargs = {
+        'tenant': venta_locked.tenant,
+        'sucursal': venta_locked.sucursal,
+        'folio': folio,
+        'venta': venta_locked,
+        'turno': turno_activo,
+        'usuario': usuario,
+        'autorizado_por': supervisor,
+        'motivo': motivo.strip(),
+        'resolucion': resolucion,
+        'total_devuelto': total_devuelto,
+        'notas': (notas or '').strip(),
+    }
+    if client_uuid is not None:
+        kwargs['client_uuid'] = client_uuid
+
+    devolucion = Devolucion.objects.create(**kwargs)
+
+    detalles_objs = []
+    for ln in lineas_nuevas:
+        detalles_objs.append(
+            DetalleDevolucion(
+                devolucion=devolucion,
+                detalle_venta=ln['detalle_venta'],
+                variante=ln['variante'],
+                cantidad=ln['cantidad'],
+                monto_linea=ln['monto_linea'],
+                estado_producto=ln['estado_producto'],
+            )
+        )
+        # Reingreso automático al inventario solo si está en buen estado y no es servicio
+        if (
+            ln['estado_producto'] == DetalleDevolucion.EstadoProducto.BUEN_ESTADO
+            and not ln['variante'].producto.es_servicio
+        ):
+            registrar_movimiento_kardex(
+                sucursal=venta_locked.sucursal,
+                variante=ln['variante'],
+                tipo=MovimientoKardex.Tipo.DEVOLUCION,
+                cantidad=ln['cantidad'],
+                usuario=usuario,
+                costo_unitario=ln['detalle_venta'].costo_unitario,
+                motivo=f'Devolución {folio} (venta {venta_locked.folio}): {motivo.strip()}',
+                referencia_tipo='devolucion',
+                referencia_id=devolucion.id,
+            )
+
+    DetalleDevolucion.objects.bulk_create(detalles_objs)
+
+    # Aplicar resolución financiera
+    if resolucion == Devolucion.Resolucion.REEMBOLSO_EFECTIVO and turno_activo:
+        turno_locked = TurnoCaja.objects.select_for_update().get(pk=turno_activo.pk)
+        turno_locked.total_reembolsos_efectivo = _q2(
+            turno_locked.total_reembolsos_efectivo + total_devuelto
+        )
+        turno_locked.save(update_fields=['total_reembolsos_efectivo', 'actualizado_en'])
+    elif resolucion == Devolucion.Resolucion.NOTA_CREDITO:
+        cliente_locked = Cliente.objects.select_for_update().get(pk=venta_locked.cliente_id)
+        cliente_locked.saldo_a_favor = _q2(cliente_locked.saldo_a_favor + total_devuelto)
+        cliente_locked.save(update_fields=['saldo_a_favor', 'actualizado_en'])
+    elif resolucion == Devolucion.Resolucion.AJUSTE_CREDITO:
+        cliente_locked = Cliente.objects.select_for_update().get(pk=venta_locked.cliente_id)
+        cliente_locked.saldo_pendiente = _q2(cliente_locked.saldo_pendiente - total_devuelto)
+        cliente_locked.save(update_fields=['saldo_pendiente', 'actualizado_en'])
+
+    # Determinar si la venta quedó devuelta totalmente o parcialmente
+    devolucion_total = True
+    for det_id, det_v in detalles_venta_map.items():
+        total_dev_linea = devueltas_previas.get(det_id, Decimal('0.000')) + acumulado_en_esta_peticion.get(
+            det_id, Decimal('0.000')
+        )
+        if total_dev_linea < det_v.cantidad:
+            devolucion_total = False
+            break
+
+    venta_locked.estado = Venta.Estado.DEVUELTA if devolucion_total else Venta.Estado.DEVUELTA_PARCIAL
+    venta_locked.save(update_fields=['estado', 'actualizado_en'])
+
+    return devolucion, True
+
