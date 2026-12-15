@@ -41,6 +41,7 @@ INSTALLED_APPS = [
     'rest_framework_simplejwt',
     'rest_framework_simplejwt.token_blacklist',
     'django_filters',
+    'drf_spectacular',
     # Local apps
     'negocios',
     'usuarios',
@@ -49,6 +50,7 @@ INSTALLED_APPS = [
     'inventario',
     'caja',
     'ventas',
+    'reportes',
 ]
 
 MIDDLEWARE = [
@@ -169,6 +171,7 @@ CORS_ALLOW_HEADERS = [
 
 # Django REST Framework
 REST_FRAMEWORK = {
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ],
@@ -182,6 +185,22 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 25,
+}
+
+
+# OpenAPI / Swagger UI (drf-spectacular)
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'POS Django API',
+    'DESCRIPTION': (
+        'API REST del sistema Punto de Venta multi-tenant / multi-sucursal con RBAC granular, '
+        'catálogo Offline-First, Kardex auditado, cortes de caja ciegos, pagos mixtos, '
+        'devoluciones con autorización de supervisor, tickets 58mm/80mm y dashboard operativo.'
+    ),
+    'VERSION': '1.0.0',
+    'SERVE_INCLUDE_SCHEMA': False,
+    'SWAGGER_UI_SETTINGS': {
+        'persistAuthorization': True,
+    },
 }
 
 
